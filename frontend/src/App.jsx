@@ -22,16 +22,31 @@ function mediaUrl(value) {
   return `${BACKEND}${value.startsWith('/') ? value : `/${value}`}`
 }
 
+async function getCsrfToken() {
+  const response = await fetch(`${API}/csrf/`, {
+    credentials: 'include',
+  })
+  if (!response.ok) {
+    throw new Error('Unable to initialize CSRF protection. Please retry.')
+  }
+  const data = await response.json().catch(() => ({}))
+  if (!data.csrfToken) {
+    throw new Error('CSRF initialization failed: no token was returned.')
+  }
+  return data.csrfToken
+}
+
 async function api(path, options = {}) {
   const method = (options.method || 'GET').toUpperCase()
-  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
-    await fetch(`${API}/csrf/`, { credentials: 'include' })
-  }
   const headers = {
     ...(options.headers || {}),
   }
   if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
-    headers['X-CSRFToken'] = getCookie('csrftoken') || ''
+    try {
+      headers['X-CSRFToken'] = await getCsrfToken()
+    } catch (error) {
+      throw error
+    }
   }
   const response = await fetch(`${API}${path}`, {
     ...options,
@@ -40,11 +55,6 @@ async function api(path, options = {}) {
   })
   if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail || 'Request failed')
   return response.status === 204 ? null : response.json()
-}
-
-function getCookie(name) {
-  const pair = document.cookie.split('; ').find(row => row.startsWith(`${name}=`))
-  return pair ? decodeURIComponent(pair.split('=')[1]) : ''
 }
 
 function ThemeToggle({ theme, onToggle, compact = false }) {

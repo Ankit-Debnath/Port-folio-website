@@ -3,7 +3,8 @@ from django.contrib.auth import update_session_auth_hash
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db.models import Count, Q
-from django.views.decorators.csrf import ensure_csrf_cookie
+from django.middleware.csrf import get_token
+from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny, IsAdminUser
 from rest_framework.response import Response
@@ -63,11 +64,16 @@ class AchievementListAPI(generics.ListAPIView):
 @permission_classes([AllowAny])
 @ensure_csrf_cookie
 def csrf_api(request):
-    return Response({'detail': 'CSRF cookie set.'})
+    csrf_token = get_token(request)
+    return Response({
+        'detail': 'CSRF cookie set.',
+        'csrfToken': csrf_token,
+    })
 
 
 @api_view(['POST'])
 @permission_classes([AllowAny])
+@csrf_protect
 def login_api(request):
     username = request.data.get('username', '')
     password = request.data.get('password', '')
