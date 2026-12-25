@@ -14,12 +14,13 @@ const API_BASE = (
 const API = !API_BASE
   ? '/api'
   : (API_BASE.endsWith('/api') ? API_BASE : `${API_BASE}/api`)
-const BACKEND = API_BASE.endsWith('/api') ? API_BASE.slice(0, -4) : API_BASE
 
-function mediaUrl(value) {
-  if (!value) return ''
-  if (/^https?:\/\//i.test(value)) return value
-  return `${BACKEND}${value.startsWith('/') ? value : `/${value}`}`
+const PROFILE_IMAGE_URL = '/images/profile.jpeg'
+const RESUME_URL = '/files/resume.pdf'
+const RESUME_AVAILABLE = false
+const PROJECT_IMAGES = {
+  // Add entries once the corresponding files exist in frontend/public/images/.
+  // 'docusense-ai': '/images/docusense-ai.png',
 }
 
 async function getCsrfToken() {
@@ -76,6 +77,8 @@ function PublicPortfolio({ theme, onToggleTheme }) {
   const [menu, setMenu] = useState(false)
   const [contact, setContact] = useState({ name: '', email: '', subject: '', message: '' })
   const [sent, setSent] = useState('')
+  const [profileImageError, setProfileImageError] = useState(false)
+  const [failedProjectImages, setFailedProjectImages] = useState({})
 
   useEffect(() => {
     Promise.all([
@@ -133,7 +136,7 @@ function PublicPortfolio({ theme, onToggleTheme }) {
             <h2>{profile.title || 'AI & Machine Learning Engineer'}</h2>
             <p className="intro">{profile.bio || 'Computer Science Engineering student specializing in Artificial Intelligence and Machine Learning.'}</p>
             <div className="hero-actions">
-              {profile.resume ? <a className="button primary" href={mediaUrl(profile.resume)} target="_blank">Download Resume</a> : null}
+              {RESUME_AVAILABLE ? <a className="button primary" href={RESUME_URL} target="_blank" rel="noopener noreferrer">Download Resume</a> : null}
               <a className="button secondary" href="#projects">View My Work</a>
             </div>
             <div className="socials">
@@ -143,7 +146,7 @@ function PublicPortfolio({ theme, onToggleTheme }) {
           </motion.div>
           <motion.div className="hero-visual" initial={{opacity:0,scale:.96}} animate={{opacity:1,scale:1}} transition={{duration:.65,delay:.12,ease:'easeOut'}}>
             <div className="portrait">
-              {profile.profile_image ? <img src={mediaUrl(profile.profile_image)} alt={profile.name} /> :
+              {!profileImageError ? <img src={PROFILE_IMAGE_URL} alt={profile.name || 'Ankit Debnath'} onError={() => setProfileImageError(true)} /> :
                 <div className="avatar"><span>A</span><small>AD</small></div>}
             </div>
             <div className="orbit orbit-one"></div>
@@ -187,8 +190,11 @@ function PublicPortfolio({ theme, onToggleTheme }) {
         {data.projects.length > 0 && <section className="section" id="projects">
           <div className="section-heading"><p>04</p><h2>Featured Projects</h2></div>
           <div className="project-grid">
-            {data.projects.map(project => <article className="project-card" key={project.id}>
-              <div className="project-image">{project.image ? <img src={project.image} alt="" /> : <div className="project-placeholder">{project.title.charAt(0)}</div>}</div>
+            {data.projects.map(project => {
+              const projectImage = PROJECT_IMAGES[project.slug]
+              const showProjectImage = Boolean(projectImage && !failedProjectImages[project.slug])
+              return <article className="project-card" key={project.id}>
+              <div className="project-image">{showProjectImage ? <img src={projectImage} alt={project.title} onError={() => setFailedProjectImages(prev => ({ ...prev, [project.slug]: true }))} /> : <div className="project-placeholder">{project.title.charAt(0)}</div>}</div>
               <div className="project-body">
                 {project.category && <span className="tag">{project.category}</span>}
                 <h3>{project.title}</h3>
@@ -199,7 +205,8 @@ function PublicPortfolio({ theme, onToggleTheme }) {
                   {project.live_url && <a href={project.live_url} target="_blank" rel="noreferrer">Live Demo ↗</a>}
                 </div>
               </div>
-            </article>)}
+            </article>
+            })}
           </div>
         </section>}
 
@@ -254,8 +261,6 @@ function AdminDashboard({ theme, onToggleTheme }) {
   const [editingSkillId, setEditingSkillId] = useState(null)
   const [educationForm, setEducationForm] = useState({ institution: '', degree: '', specialization: '', start_year: '', end_year: '', description: '' })
   const [editingEducationId, setEditingEducationId] = useState(null)
-  const [profileImage, setProfileImage] = useState(null)
-  const [profileImagePreview, setProfileImagePreview] = useState('')
   const [passwordForm, setPasswordForm] = useState({ current_password: '', new_password: '', confirm_password: '' })
   const [passwordStatus, setPasswordStatus] = useState('')
 
@@ -267,7 +272,7 @@ function AdminDashboard({ theme, onToggleTheme }) {
     if (!user) return
     Promise.all([api('/admin/dashboard/'), api('/admin/projects/'), api('/admin/skills/'), api('/admin/education/'), api('/admin/messages/'), api('/admin/profile/')])
       .then(([nextStats, nextProjects, nextSkills, nextEducation, nextMessages, nextProfile]) => {
-        setStats(nextStats); setProjects(nextProjects); setSkills(nextSkills); setEducation(nextEducation); setMessages(nextMessages); setProfile(nextProfile); setProfileImagePreview(mediaUrl(nextProfile.profile_image))
+        setStats(nextStats); setProjects(nextProjects); setSkills(nextSkills); setEducation(nextEducation); setMessages(nextMessages); setProfile(nextProfile)
       }).catch(setError)
   }, [user])
 
@@ -416,36 +421,19 @@ function AdminDashboard({ theme, onToggleTheme }) {
     event.preventDefault()
     setError('')
     try {
-      const formData = new FormData()
+      const payload = {}
       ;['name', 'title', 'bio', 'email', 'github_url', 'linkedin_url'].forEach(field => {
-        formData.append(field, profile[field] || '')
+        payload[field] = profile[field] || ''
       })
-      if (profileImage) formData.append('profile_image', profileImage)
-      const updated = await api('/admin/profile/', { method: 'PATCH', body: formData })
+      const updated = await api('/admin/profile/', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
       setProfile(updated)
-      setProfileImage(null)
-      setProfileImagePreview(mediaUrl(updated.profile_image))
     } catch (error) {
       setError(error.message)
     }
-  }
-
-  function selectProfileImage(event) {
-    const file = event.target.files?.[0]
-    if (!file) return
-    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
-      setError('Profile picture must be a JPG, PNG, or WebP image.')
-      event.target.value = ''
-      return
-    }
-    if (file.size > 5 * 1024 * 1024) {
-      setError('Profile picture must be smaller than 5 MB.')
-      event.target.value = ''
-      return
-    }
-    setError('')
-    setProfileImage(file)
-    setProfileImagePreview(URL.createObjectURL(file))
   }
 
   async function openMessage(message) {
@@ -660,12 +648,6 @@ function AdminDashboard({ theme, onToggleTheme }) {
         </div>}
         {section === 'profile' && <form className="admin-form" onSubmit={saveProfile}>
           <h2>Personal Information</h2>
-          <div className="profile-image-admin">
-            <div className="profile-image-preview">
-              {profileImagePreview ? <img src={profileImagePreview} alt="Profile preview" /> : <span>{(profile.name || 'A').charAt(0).toUpperCase()}</span>}
-            </div>
-            <label>Profile picture<input type="file" accept="image/jpeg,image/png,image/webp" onChange={selectProfileImage} /></label>
-          </div>
           <div className="form-row"><label>Name<input value={profile.name || ''} onChange={e => setProfile({...profile, name: e.target.value})} /></label><label>Professional title<input value={profile.title || ''} onChange={e => setProfile({...profile, title: e.target.value})} /></label></div>
           <label>Email<input type="email" value={profile.email || ''} onChange={e => setProfile({...profile, email: e.target.value})} /></label>
           <label>Bio<textarea value={profile.bio || ''} onChange={e => setProfile({...profile, bio: e.target.value})} /></label>

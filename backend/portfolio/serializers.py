@@ -21,6 +21,14 @@ class ProfileSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError('Profile picture must be smaller than 5 MB.')
         return value
 
+    def update(self, instance, validated_data):
+        incoming_image = validated_data.pop('profile_image', None)
+        instance = super().update(instance, validated_data)
+        if incoming_image:
+            instance.profile_image = incoming_image
+            instance.save(update_fields=['profile_image'])
+        return instance
+
 
 class ProjectSerializer(serializers.ModelSerializer):
     class Meta:
