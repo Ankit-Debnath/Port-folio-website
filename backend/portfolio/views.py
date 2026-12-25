@@ -12,7 +12,7 @@ from rest_framework import generics, status
 from .models import Achievement, Education, Experience, Profile, Project, Skill
 from .serializers import (
     AchievementSerializer, EducationSerializer, ExperienceSerializer,
-    ProfileSerializer, ProjectSerializer, SkillSerializer,
+    ProfileSerializer, ProjectSerializer, PublicExperienceSerializer, SkillSerializer,
 )
 from contact.models import ContactMessage
 
@@ -52,7 +52,7 @@ class EducationListAPI(generics.ListAPIView):
 
 class ExperienceListAPI(generics.ListAPIView):
     queryset = Experience.objects.all()
-    serializer_class = ExperienceSerializer
+    serializer_class = PublicExperienceSerializer
 
 
 class AchievementListAPI(generics.ListAPIView):

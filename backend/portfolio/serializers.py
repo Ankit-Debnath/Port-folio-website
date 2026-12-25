@@ -56,10 +56,74 @@ class EducationSerializer(serializers.ModelSerializer):
         fields = '__all__'
 
 
+class PublicExperienceSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Experience
+        fields = [
+            'id',
+            'job_title',
+            'company',
+            'employment_type',
+            'location',
+            'start_date',
+            'end_date',
+            'is_current',
+            'description',
+            'display_order',
+        ]
+
+
 class ExperienceSerializer(serializers.ModelSerializer):
     class Meta:
         model = Experience
-        fields = '__all__'
+        fields = [
+            'id',
+            'job_title',
+            'company',
+            'employment_type',
+            'location',
+            'start_date',
+            'end_date',
+            'is_current',
+            'description',
+            'display_order',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = ['id', 'created_at', 'updated_at']
+
+    def validate_job_title(self, value):
+        value = value.strip()
+        if not value:
+            raise serializers.ValidationError('Job title is required.')
+        return value
+
+    def validate_company(self, value):
+        value = value.strip()
+        if not value:
+            raise serializers.ValidationError('Company is required.')
+        return value
+
+    def validate_description(self, value):
+        value = value.strip()
+        if not value:
+            raise serializers.ValidationError('Description is required.')
+        return value
+
+    def validate(self, attrs):
+        is_current = attrs.get('is_current', getattr(self.instance, 'is_current', False))
+        start_date = attrs.get('start_date', getattr(self.instance, 'start_date', None))
+        end_date = attrs.get('end_date', getattr(self.instance, 'end_date', None))
+
+        if is_current and end_date is not None:
+            raise serializers.ValidationError({
+                'end_date': 'End date must be empty when currently working in this role.',
+            })
+        if end_date is not None and start_date is not None and end_date < start_date:
+            raise serializers.ValidationError({
+                'end_date': 'End date cannot be earlier than start date.',
+            })
+        return attrs
 
 
 class AchievementSerializer(serializers.ModelSerializer):

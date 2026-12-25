@@ -1,5 +1,6 @@
-from django.db import models
+from django.core.exceptions import ValidationError
 from django.core.validators import FileExtensionValidator
+from django.db import models
 from django.utils.text import slugify
 
 
@@ -77,18 +78,46 @@ class Education(models.Model):
 
 
 class Experience(models.Model):
-    organization = models.CharField(max_length=180)
-    position = models.CharField(max_length=180)
-    description = models.TextField(blank=True)
+    EMPLOYMENT_TYPE_CHOICES = [
+        ('Full-time', 'Full-time'),
+        ('Part-time', 'Part-time'),
+        ('Internship', 'Internship'),
+        ('Freelance', 'Freelance'),
+        ('Contract', 'Contract'),
+        ('Other', 'Other'),
+    ]
+
+    job_title = models.CharField(max_length=180)
+    company = models.CharField(max_length=180)
+    employment_type = models.CharField(
+        max_length=32,
+        choices=EMPLOYMENT_TYPE_CHOICES,
+        default='Full-time',
+    )
+    location = models.CharField(max_length=180, blank=True, default='')
     start_date = models.DateField()
     end_date = models.DateField(blank=True, null=True)
     is_current = models.BooleanField(default=False)
+    description = models.TextField(blank=True, default='')
+    display_order = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        ordering = ['-start_date']
+        ordering = ['display_order', '-start_date', '-id']
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.is_current and self.end_date is not None:
+            errors['end_date'] = 'End date must be empty when currently working in this role.'
+        elif self.end_date is not None and self.start_date is not None and self.end_date < self.start_date:
+            errors['end_date'] = 'End date cannot be earlier than start date.'
+        if errors:
+            raise ValidationError(errors)
 
     def __str__(self):
-        return f'{self.position} - {self.organization}'
+        return f'{self.job_title} - {self.company}'
 
 
 class Achievement(models.Model):

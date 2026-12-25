@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
-  LayoutDashboard, Menu, Moon, Sun, UserRound, X,
+  Briefcase, LayoutDashboard, Menu, Moon, Sun, UserRound, X,
   GraduationCap, FolderKanban, MessageSquare, KeyRound, Sparkles
 } from 'lucide-react'
 import './App.css'
@@ -21,6 +21,36 @@ const RESUME_AVAILABLE = false
 const PROJECT_IMAGES = {
   // Add entries once the corresponding files exist in frontend/public/images/.
   // 'docusense-ai': '/images/docusense-ai.png',
+}
+const EMPLOYMENT_TYPES = ['Full-time', 'Part-time', 'Internship', 'Freelance', 'Contract', 'Other']
+const EMPTY_EXPERIENCE_FORM = {
+  job_title: '',
+  company: '',
+  employment_type: 'Full-time',
+  location: '',
+  start_date: '',
+  end_date: '',
+  is_current: false,
+  description: '',
+  display_order: 0,
+}
+
+function formatExperienceDate(value) {
+  if (!value) return ''
+  const [year, month, day] = String(value).split('-').map(Number)
+  if (!year || !month) return value
+  const date = new Date(year, month - 1, day || 1)
+  return date.toLocaleDateString('en-US', { month: 'short', year: 'numeric' })
+}
+
+function sortExperiences(items) {
+  return [...items].sort((a, b) => {
+    const orderDiff = (Number(a.display_order) || 0) - (Number(b.display_order) || 0)
+    if (orderDiff !== 0) return orderDiff
+    const dateDiff = String(b.start_date || '').localeCompare(String(a.start_date || ''))
+    if (dateDiff !== 0) return dateDiff
+    return (b.id || 0) - (a.id || 0)
+  })
 }
 
 async function getCsrfToken() {
@@ -54,7 +84,13 @@ async function api(path, options = {}) {
     credentials: 'include',
     headers,
   })
-  if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail || 'Request failed')
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}))
+    const message = body.detail || Object.entries(body).map(([field, value]) =>
+      `${field.replace(/_/g, ' ')}: ${Array.isArray(value) ? value.join(' ') : value}`
+    ).join(' ')
+    throw new Error(message || 'Request failed')
+  }
   return response.status === 204 ? null : response.json()
 }
 
@@ -83,7 +119,7 @@ function PublicPortfolio({ theme, onToggleTheme }) {
   useEffect(() => {
     Promise.all([
       api('/profile/'), api('/projects/'), api('/skills/'), api('/education/'),
-      api('/experience/'), api('/achievements/'),
+      api('/experiences/'), api('/achievements/'),
     ]).then(([profile, projects, skills, education, experience, achievements]) =>
       setData({ profile, projects, skills, education, experience, achievements })
     ).catch(() => {})
@@ -210,16 +246,29 @@ function PublicPortfolio({ theme, onToggleTheme }) {
           </div>
         </section>}
 
-        {data.experience.length > 0 && <section className="section" id="experience">
-          <div className="section-heading"><p>05</p><h2>Experience</h2></div>
-          <div className="cards">
-            {data.experience.map(item => <article className="info-card" key={item.id}>
-              <span className="date">{item.start_date} — {item.is_current ? 'Present' : item.end_date}</span><h3>{item.position}</h3><h4>{item.organization}</h4><p>{item.description}</p>
-            </article>)}
-          </div>
+        {(data.experience.length > 0 || data.achievements.length > 0) && <section className="section" id="experience">
+          {data.experience.length > 0 && <>
+            <div className="section-heading"><p>05</p><h2>Experience</h2></div>
+            <div className="timeline experience-timeline">
+              {data.experience.map(item => <motion.article className="timeline-item experience-card" key={item.id} initial={{opacity:0,y:16}} whileInView={{opacity:1,y:0}} viewport={{once:true,amount:.2}} transition={{duration:.4,ease:'easeOut'}}>
+                <div className="timeline-year">{formatExperienceDate(item.start_date)} — {item.is_current ? 'Present' : formatExperienceDate(item.end_date)}</div>
+                <div className="experience-content">
+                  <div className="experience-header">
+                    <h3>{item.job_title}</h3>
+                    {item.employment_type && <span className="employment-badge">{item.employment_type}</span>}
+                  </div>
+                  <div className="experience-meta">
+                    <h4>{item.company}</h4>
+                    {item.location && <span className="experience-location">{item.location}</span>}
+                  </div>
+                  {item.description && <p className="experience-description">{item.description}</p>}
+                </div>
+              </motion.article>)}
+            </div>
+          </>}
           {data.achievements.length > 0 && <div className="achievements">
             <h3>Achievements & Certifications</h3>
-            {data.achievements.map(item => <div className="achievement" key={item.id}><div className="achievement-icon">✓</div><div><strong>{item.title}</strong><span>{item.organization}</span></div>{item.certificate_url && <a href={item.certificate_url} target="_blank">View ↗</a>}</div>)}
+            {data.achievements.map(item => <div className="achievement" key={item.id}><div className="achievement-icon">✓</div><div><strong>{item.title}</strong><span>{item.organization}</span></div>{item.certificate_url && <a href={item.certificate_url} target="_blank" rel="noopener noreferrer">View ↗</a>}</div>)}
           </div>}
         </section>}
 
@@ -252,6 +301,14 @@ function AdminDashboard({ theme, onToggleTheme }) {
   const [projects, setProjects] = useState([])
   const [skills, setSkills] = useState([])
   const [education, setEducation] = useState([])
+  const [experiences, setExperiences] = useState([])
+  const [experiencesLoaded, setExperiencesLoaded] = useState(false)
+  const [experiencesLoading, setExperiencesLoading] = useState(false)
+  const [experienceForm, setExperienceForm] = useState(EMPTY_EXPERIENCE_FORM)
+  const [editingExperienceId, setEditingExperienceId] = useState(null)
+  const [experienceSaving, setExperienceSaving] = useState(false)
+  const [experienceStatus, setExperienceStatus] = useState('')
+  const [experienceError, setExperienceError] = useState('')
   const [messages, setMessages] = useState([])
   const [selectedMessage, setSelectedMessage] = useState(null)
   const [profile, setProfile] = useState({})
@@ -270,10 +327,33 @@ function AdminDashboard({ theme, onToggleTheme }) {
 
   useEffect(() => {
     if (!user) return
-    Promise.all([api('/admin/dashboard/'), api('/admin/projects/'), api('/admin/skills/'), api('/admin/education/'), api('/admin/messages/'), api('/admin/profile/')])
-      .then(([nextStats, nextProjects, nextSkills, nextEducation, nextMessages, nextProfile]) => {
-        setStats(nextStats); setProjects(nextProjects); setSkills(nextSkills); setEducation(nextEducation); setMessages(nextMessages); setProfile(nextProfile)
-      }).catch(setError)
+    let active = true
+    Promise.all([
+      api('/admin/dashboard/'),
+      api('/admin/projects/'),
+      api('/admin/skills/'),
+      api('/admin/education/'),
+      api('/admin/experiences/'),
+      api('/admin/messages/'),
+      api('/admin/profile/'),
+    ])
+      .then(([nextStats, nextProjects, nextSkills, nextEducation, nextExperiences, nextMessages, nextProfile]) => {
+        if (!active) return
+        setStats(nextStats)
+        setProjects(nextProjects)
+        setSkills(nextSkills)
+        setEducation(nextEducation)
+        setExperiences(sortExperiences(nextExperiences))
+        setMessages(nextMessages)
+        setProfile(nextProfile)
+      })
+      .catch(error => {
+        if (active) setError(error)
+      })
+      .finally(() => {
+        if (active) setExperiencesLoaded(true)
+      })
+    return () => { active = false }
   }, [user])
 
   async function signIn(event) {
@@ -283,7 +363,7 @@ function AdminDashboard({ theme, onToggleTheme }) {
   }
 
   async function logout() {
-    await api('/auth/logout/', { method: 'POST' }); setUser(null)
+    await api('/auth/logout/', { method: 'POST' }); setUser(null); setExperiencesLoaded(false)
   }
 
   async function createProject(event) {
@@ -417,6 +497,117 @@ function AdminDashboard({ theme, onToggleTheme }) {
     }
   }
 
+  async function refreshExperiences() {
+    setExperiencesLoading(true)
+    try {
+      const nextExperiences = await api('/admin/experiences/')
+      setExperiences(sortExperiences(nextExperiences))
+      setStats(current => ({ ...current, experience: nextExperiences.length }))
+    } finally {
+      setExperiencesLoading(false)
+    }
+  }
+
+  async function saveExperience(event) {
+    event.preventDefault()
+    setError('')
+    setExperienceError('')
+    setExperienceStatus('')
+
+    const jobTitle = experienceForm.job_title.trim()
+    const company = experienceForm.company.trim()
+    const description = experienceForm.description.trim()
+    if (!jobTitle || !company || !experienceForm.start_date || !description) {
+      setExperienceError('Please fill in job title, company, start date, and description.')
+      return
+    }
+    if (!experienceForm.is_current && experienceForm.end_date && experienceForm.end_date < experienceForm.start_date) {
+      setExperienceError('End date cannot be earlier than start date.')
+      return
+    }
+
+    const payload = {
+      job_title: jobTitle,
+      company,
+      employment_type: experienceForm.employment_type,
+      location: experienceForm.location.trim(),
+      start_date: experienceForm.start_date,
+      end_date: experienceForm.is_current ? null : (experienceForm.end_date || null),
+      is_current: Boolean(experienceForm.is_current),
+      description,
+      display_order: Number(experienceForm.display_order) || 0,
+    }
+
+    setExperienceSaving(true)
+    try {
+      if (editingExperienceId) {
+        const updated = await api(`/admin/experiences/${editingExperienceId}/`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        })
+        setExperiences(current => sortExperiences(current.map(item => item.id === editingExperienceId ? updated : item)))
+        setExperienceStatus('Experience updated successfully.')
+      } else {
+        const created = await api('/admin/experiences/', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        })
+        setExperiences(current => sortExperiences([...current, created]))
+        setStats(current => ({ ...current, experience: (current.experience || 0) + 1 }))
+        setExperienceStatus('Experience added successfully.')
+      }
+      setExperienceForm(EMPTY_EXPERIENCE_FORM)
+      setEditingExperienceId(null)
+    } catch (error) {
+      setExperienceError(error.message)
+    } finally {
+      setExperienceSaving(false)
+    }
+  }
+
+  function editExperience(item) {
+    setExperienceError('')
+    setExperienceStatus('')
+    setEditingExperienceId(item.id)
+    setExperienceForm({
+      job_title: item.job_title || '',
+      company: item.company || '',
+      employment_type: item.employment_type || 'Full-time',
+      location: item.location || '',
+      start_date: item.start_date || '',
+      end_date: item.is_current ? '' : (item.end_date || ''),
+      is_current: Boolean(item.is_current),
+      description: item.description || '',
+      display_order: item.display_order ?? 0,
+    })
+  }
+
+  function cancelExperienceEdit() {
+    setEditingExperienceId(null)
+    setExperienceForm(EMPTY_EXPERIENCE_FORM)
+    setExperienceError('')
+    setExperienceStatus('')
+  }
+
+  async function removeExperience(id) {
+    if (!window.confirm('Delete this experience entry? This action cannot be undone.')) return
+    setExperienceError('')
+    setExperienceStatus('')
+    try {
+      await api(`/admin/experiences/${id}/`, { method: 'DELETE' })
+      await refreshExperiences()
+      if (editingExperienceId === id) {
+        setEditingExperienceId(null)
+        setExperienceForm(EMPTY_EXPERIENCE_FORM)
+      }
+      setExperienceStatus('Experience deleted successfully.')
+    } catch (error) {
+      setExperienceError(error.message)
+    }
+  }
+
   async function saveProfile(event) {
     event.preventDefault()
     setError('')
@@ -513,6 +704,7 @@ function AdminDashboard({ theme, onToggleTheme }) {
           {[
             ['overview','Dashboard', LayoutDashboard], ['projects','Projects', FolderKanban],
             ['skills','Skills', Sparkles], ['education','Education', GraduationCap],
+            ['experiences','Experience', Briefcase],
             ['messages','Messages', MessageSquare], ['profile','Profile', UserRound],
             ['password','Password', KeyRound],
           ].map(([key, label, Icon]) =>
@@ -524,7 +716,7 @@ function AdminDashboard({ theme, onToggleTheme }) {
       </aside>
       <main className="admin-main">
         <header>
-          <div><p>ADMIN DASHBOARD</p><h1>{section === 'overview' ? 'Overview' : section[0].toUpperCase() + section.slice(1)}</h1></div>
+          <div><p>ADMIN DASHBOARD</p><h1>{section === 'overview' ? 'Overview' : section === 'experiences' ? 'Experience Management' : section[0].toUpperCase() + section.slice(1)}</h1></div>
           <div className="admin-header-actions">
             <ThemeToggle theme={theme} onToggle={onToggleTheme} compact />
             <span className="user-chip">{user.username}</span>
@@ -532,7 +724,7 @@ function AdminDashboard({ theme, onToggleTheme }) {
         </header>
         {error && <div className="error">{error}</div>}
         {section === 'overview' && <div className="stat-grid">
-          {[['Total Projects', stats.total], ['Published', stats.published], ['Drafts', stats.drafts], ['Skills', stats.skills], ['Messages', stats.messages], ['Unread', stats.unread_messages]].map(([label, value]) => <article key={label}><span>{label}</span><strong>{value || 0}</strong></article>)}
+          {[['Total Projects', stats.total], ['Published', stats.published], ['Drafts', stats.drafts], ['Skills', stats.skills], ['Experience', stats.experience], ['Messages', stats.messages], ['Unread', stats.unread_messages]].map(([label, value]) => <article key={label}><span>{label}</span><strong>{value || 0}</strong></article>)}
         </div>}
         {section === 'projects' && <div>
           <form className="admin-form" onSubmit={createProject}>
@@ -619,6 +811,77 @@ function AdminDashboard({ theme, onToggleTheme }) {
               </div>
             </article>)}
           </div>
+        </div>}
+        {section === 'experiences' && <div>
+          <form className="admin-form" onSubmit={saveExperience}>
+            <h2>{editingExperienceId ? 'Edit Experience' : 'Add Experience'}</h2>
+            {experienceError && <div className="error">{experienceError}</div>}
+            {experienceStatus && <div className="password-success">{experienceStatus}</div>}
+            <div className="form-row">
+              <label>Job title<input required placeholder="e.g. ML Engineering Intern" value={experienceForm.job_title} onChange={e => setExperienceForm({...experienceForm, job_title: e.target.value})} /></label>
+              <label>Company<input required placeholder="e.g. Acme AI Labs" value={experienceForm.company} onChange={e => setExperienceForm({...experienceForm, company: e.target.value})} /></label>
+            </div>
+            <div className="form-row">
+              <label>Employment type
+                <select value={experienceForm.employment_type} onChange={e => setExperienceForm({...experienceForm, employment_type: e.target.value})}>
+                  {EMPLOYMENT_TYPES.map(type => <option key={type} value={type}>{type}</option>)}
+                </select>
+              </label>
+              <label>Location<input placeholder="e.g. Remote or Kolkata, India" value={experienceForm.location} onChange={e => setExperienceForm({...experienceForm, location: e.target.value})} /></label>
+            </div>
+            <div className="form-row">
+              <label>Start date<input required type="date" value={experienceForm.start_date} onChange={e => setExperienceForm({...experienceForm, start_date: e.target.value})} /></label>
+              <label>End date<input type="date" disabled={experienceForm.is_current} min={experienceForm.start_date || undefined} value={experienceForm.is_current ? '' : experienceForm.end_date} onChange={e => setExperienceForm({...experienceForm, end_date: e.target.value})} /></label>
+            </div>
+            <div className="form-row">
+              <label className="check experience-current-check">
+                <input
+                  type="checkbox"
+                  checked={experienceForm.is_current}
+                  onChange={e => setExperienceForm({
+                    ...experienceForm,
+                    is_current: e.target.checked,
+                    end_date: e.target.checked ? '' : experienceForm.end_date,
+                  })}
+                />
+                Currently working here
+              </label>
+              <label>Display order<input type="number" min="0" value={experienceForm.display_order} onChange={e => setExperienceForm({...experienceForm, display_order: e.target.value})} /></label>
+            </div>
+            <label>Description<textarea required placeholder="Describe your responsibilities, achievements, and impact..." value={experienceForm.description} onChange={e => setExperienceForm({...experienceForm, description: e.target.value})} /></label>
+            <div className="admin-form-actions">
+              <button className="button primary" type="submit" disabled={experienceSaving}>
+                {experienceSaving ? 'Saving...' : (editingExperienceId ? 'Save Changes' : 'Add Experience')}
+              </button>
+              {editingExperienceId && <button className="button secondary" type="button" onClick={cancelExperienceEdit} disabled={experienceSaving}>Cancel</button>}
+            </div>
+          </form>
+          {experiencesLoading || !experiencesLoaded ? (
+            <div className="empty-state">Loading experience entries...</div>
+          ) : experiences.length === 0 ? (
+            <div className="empty-state">No experience entries yet. Add your first role above.</div>
+          ) : (
+            <div className="experience-list">
+              {experiences.map(item => <article className="experience-row" key={item.id}>
+                <div className="experience-main">
+                  <div className="experience-header">
+                    <strong>{item.job_title}</strong>
+                    <span className="employment-badge">{item.employment_type}</span>
+                  </div>
+                  <span>{item.company}{item.location ? ` · ${item.location}` : ''}</span>
+                  <small className="experience-row-description">{item.description}</small>
+                </div>
+                <div className="experience-row-meta">
+                  <span className="education-years">{formatExperienceDate(item.start_date)} — {item.is_current ? 'Present' : formatExperienceDate(item.end_date)}</span>
+                  <small>Order: {item.display_order}</small>
+                </div>
+                <div className="education-actions">
+                  <button type="button" onClick={() => editExperience(item)}>Edit</button>
+                  <button type="button" className="danger" onClick={() => removeExperience(item.id)}>Delete</button>
+                </div>
+              </article>)}
+            </div>
+          )}
         </div>}
         {section === 'messages' && <div className="messages-layout">
           <div className="message-list">
