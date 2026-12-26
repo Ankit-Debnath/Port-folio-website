@@ -1,8 +1,14 @@
+import json
+import os
 import shutil
+import subprocess
+import sys
 import tempfile
 from io import BytesIO
+from pathlib import Path
 from unittest.mock import patch
 
+from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
@@ -813,3 +819,204 @@ class FileUploadSecurityTests(APITestCase):
             self.assertEqual(bomb_err_file.tell(), 0)
 
         self.assertEqual(MAX_IMAGE_PIXELS, 40_000_000)
+
+
+class SecurityHardeningTests(APITestCase):
+    def setUp(self):
+        cache.clear()
+        self.client = APIClient(enforce_csrf_checks=True)
+        self.admin = User.objects.create_user(
+            username='sec-admin',
+            password='valid-test-password-123',
+            is_staff=True,
+            is_superuser=True,
+        )
+        Profile.objects.create(
+            name='Security Portfolio',
+            title='Engineer',
+            bio='Bio',
+            email='sec@example.com',
+        )
+
+    def initialize_csrf(self):
+        response = self.client.get('/api/csrf/')
+        self.assertEqual(response.status_code, 200)
+        return response.json()['csrfToken'], response
+
+    def test_security_headers_present_on_responses(self):
+        response = self.client.get('/api/profile/')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers.get('X-Content-Type-Options'), 'nosniff')
+        self.assertEqual(response.headers.get('X-Frame-Options'), 'DENY')
+        self.assertEqual(response.headers.get('Referrer-Policy'), 'strict-origin-when-cross-origin')
+
+    def test_production_hsts_and_https_redirect_behavior(self):
+        with override_settings(
+            DEBUG=False,
+            SECURE_SSL_REDIRECT=True,
+            SECURE_HSTS_SECONDS=3600,
+            SECURE_HSTS_INCLUDE_SUBDOMAINS=False,
+            SECURE_HSTS_PRELOAD=False,
+            SECURE_PROXY_SSL_HEADER=('HTTP_X_FORWARDED_PROTO', 'https'),
+        ):
+            http_response = self.client.get('/api/profile/')
+            self.assertEqual(http_response.status_code, 301)
+            self.assertEqual(http_response.headers.get('Location'), 'https://testserver/api/profile/')
+
+            https_response = self.client.get('/api/profile/', HTTP_X_FORWARDED_PROTO='https')
+            self.assertEqual(https_response.status_code, 200)
+            hsts = https_response.headers.get('Strict-Transport-Security')
+            self.assertEqual(hsts, 'max-age=3600')
+            self.assertNotIn('includeSubDomains', hsts)
+            self.assertNotIn('preload', hsts)
+
+    def test_local_development_allows_http_without_hsts(self):
+        with override_settings(DEBUG=True, SECURE_SSL_REDIRECT=False, SECURE_HSTS_SECONDS=0):
+            response = self.client.get('/api/profile/')
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn('Strict-Transport-Security', response.headers)
+
+    def test_email_backend_selection_and_deploy_settings_in_production_mode(self):
+        # Django's test runner swaps MAILERS['default'] to locmem during tests;
+        # verify the settings module selects console for DEBUG=True and smtp for DEBUG=False.
+        self.assertEqual(
+            settings.DEFAULT_EMAIL_BACKEND,
+            'django.core.mail.backends.console.EmailBackend',
+        )
+
+        backend_dir = Path(settings.BASE_DIR)
+
+        def inspect_settings(debug_value):
+            env = os.environ.copy()
+            env.update({
+                'DEBUG': debug_value,
+                'SECRET_KEY': 'test-only-placeholder-key-not-for-production-use-0123456789',
+                'ALLOWED_HOSTS': 'testserver',
+                'CORS_ALLOWED_ORIGINS': 'https://example.vercel.app',
+                'CSRF_TRUSTED_ORIGINS': 'https://example.vercel.app',
+                'DATABASE_URL': '',
+                'EMAIL_BACKEND': '',
+            })
+            env.pop('DJANGO_SECRET_KEY', None)
+            probe = subprocess.run(
+                [
+                    sys.executable,
+                    '-c',
+                    (
+                        'import os, django; os.environ["DJANGO_SETTINGS_MODULE"]="config.settings"; '
+                        'django.setup(); from django.conf import settings; '
+                        'print(settings.MAILERS["default"]["BACKEND"]); '
+                        'print(getattr(settings, "SECURE_SSL_REDIRECT", False), '
+                        'getattr(settings, "SECURE_HSTS_SECONDS", 0), '
+                        'getattr(settings, "SECURE_HSTS_INCLUDE_SUBDOMAINS", False), '
+                        'getattr(settings, "SECURE_HSTS_PRELOAD", False))'
+                    ),
+                ],
+                cwd=backend_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return probe.stdout.strip().splitlines()
+
+        dev_lines = inspect_settings('True')
+        self.assertEqual(dev_lines[0], 'django.core.mail.backends.console.EmailBackend')
+        self.assertEqual(dev_lines[1], 'False 0 False False')
+
+        prod_lines = inspect_settings('False')
+        self.assertEqual(prod_lines[0], 'django.core.mail.backends.smtp.EmailBackend')
+        self.assertEqual(prod_lines[1], 'True 3600 False False')
+
+    def test_sensitive_api_responses_set_no_cache_headers(self):
+        def assert_no_cache(response):
+            self.assertEqual(response.headers.get('Cache-Control'), 'no-store, private')
+            self.assertEqual(response.headers.get('Pragma'), 'no-cache')
+
+        # Unauthenticated auth/csrf endpoints
+        token, csrf_resp = self.initialize_csrf()
+        assert_no_cache(csrf_resp)
+
+        unauth_me = self.client.get('/api/auth/me/')
+        self.assertEqual(unauth_me.status_code, 403)
+        assert_no_cache(unauth_me)
+
+        bad_login = self.client.post(
+            '/api/auth/login/',
+            {'username': self.admin.username, 'password': 'wrong-password'},
+            format='json',
+            HTTP_X_CSRFTOKEN=token,
+        )
+        self.assertEqual(bad_login.status_code, 401)
+        assert_no_cache(bad_login)
+
+        # Authenticated login and admin endpoints
+        login_resp = self.client.post(
+            '/api/auth/login/',
+            {'username': self.admin.username, 'password': 'valid-test-password-123'},
+            format='json',
+            HTTP_X_CSRFTOKEN=token,
+        )
+        self.assertEqual(login_resp.status_code, 200)
+        assert_no_cache(login_resp)
+
+        for endpoint in (
+            '/api/auth/me/',
+            '/api/admin/dashboard/',
+            '/api/admin/profile/',
+            '/api/admin/projects/',
+            '/api/admin/experiences/',
+            '/api/admin/skills/',
+            '/api/admin/education/',
+            '/api/admin/messages/',
+        ):
+            resp = self.client.get(endpoint)
+            self.assertEqual(resp.status_code, 200, f'Unexpected status on {endpoint}')
+            assert_no_cache(resp)
+
+        fresh_token, _ = self.initialize_csrf()
+        logout_resp = self.client.post('/api/auth/logout/', {}, format='json', HTTP_X_CSRFTOKEN=fresh_token)
+        self.assertEqual(logout_resp.status_code, 200)
+        assert_no_cache(logout_resp)
+
+    def test_public_portfolio_endpoints_preserve_expected_caching(self):
+        for endpoint in (
+            '/api/profile/',
+            '/api/projects/',
+            '/api/skills/',
+            '/api/education/',
+            '/api/experiences/',
+            '/api/achievements/',
+        ):
+            resp = self.client.get(endpoint)
+            self.assertEqual(resp.status_code, 200, f'Unexpected status on {endpoint}')
+            self.assertNotIn('no-store', resp.headers.get('Cache-Control', ''))
+
+    def test_vercel_security_headers_configuration(self):
+        vercel_path = Path(settings.BASE_DIR).parent / 'frontend' / 'vercel.json'
+        config = json.loads(vercel_path.read_text(encoding='utf-8'))
+
+        self.assertEqual(
+            config.get('rewrites'),
+            [{'source': '/(.*)', 'destination': '/index.html'}],
+        )
+        header_rules = {rule['source']: {h['key']: h['value'] for h in rule['headers']} for rule in config['headers']}
+        self.assertIn('/(.*)', header_rules)
+        headers = header_rules['/(.*)']
+
+        self.assertEqual(headers['X-Content-Type-Options'], 'nosniff')
+        self.assertEqual(headers['X-Frame-Options'], 'DENY')
+        self.assertEqual(headers['Referrer-Policy'], 'strict-origin-when-cross-origin')
+        self.assertEqual(
+            headers['Permissions-Policy'],
+            'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
+        )
+
+        csp = headers['Content-Security-Policy']
+        self.assertIn("default-src 'self'", csp)
+        self.assertIn("script-src 'self'", csp)
+        self.assertNotIn("'unsafe-eval'", csp)
+        self.assertIn("object-src 'none'", csp)
+        self.assertIn("frame-ancestors 'none'", csp)
+        self.assertIn("connect-src 'self' https://port-folio-website-8acf.onrender.com", csp)
+        self.assertNotIn('https://*.onrender.com', csp)
