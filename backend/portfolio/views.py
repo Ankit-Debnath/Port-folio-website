@@ -5,10 +5,11 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db.models import Count, Q
 from django.middleware.csrf import get_token
 from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
-from rest_framework.decorators import api_view, permission_classes
+from rest_framework.decorators import api_view, permission_classes, throttle_classes
 from rest_framework.permissions import AllowAny, IsAdminUser
 from rest_framework.response import Response
 from rest_framework import generics, status
+from config.throttles import LoginRateThrottle
 from .models import Achievement, Education, Experience, Profile, Project, Skill
 from .serializers import (
     AchievementSerializer, EducationSerializer, ExperienceSerializer,
@@ -73,6 +74,7 @@ def csrf_api(request):
 
 @api_view(['POST'])
 @permission_classes([AllowAny])
+@throttle_classes([LoginRateThrottle])
 @csrf_protect
 def login_api(request):
     username = request.data.get('username', '')

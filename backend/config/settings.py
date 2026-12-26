@@ -162,6 +162,11 @@ REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.AllowAny',
     ],
+    'DEFAULT_THROTTLE_RATES': {
+        'login': os.getenv('LOGIN_THROTTLE_RATE', '5/min'),
+        'contact': os.getenv('CONTACT_THROTTLE_RATE', '5/hour'),
+    },
+    'NUM_PROXIES': int(os.getenv('DRF_NUM_PROXIES', '0' if DEBUG else '1')),
 }
 
 CORS_ALLOWED_ORIGINS = [

@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
-  Briefcase, LayoutDashboard, Menu, Moon, Sun, UserRound, X,
+  Briefcase, Eye, EyeOff, LayoutDashboard, Loader2, Menu, Moon, Sun, UserRound, X,
   GraduationCap, FolderKanban, MessageSquare, KeyRound, Sparkles
 } from 'lucide-react'
 import './App.css'
@@ -53,39 +53,88 @@ function sortExperiences(items) {
   })
 }
 
-async function getCsrfToken() {
-  const response = await fetch(`${API}/csrf/`, {
-    credentials: 'include',
-  })
-  if (!response.ok) {
-    throw new Error('Unable to initialize CSRF protection. Please retry.')
-  }
-  const data = await response.json().catch(() => ({}))
-  if (!data.csrfToken) {
-    throw new Error('CSRF initialization failed: no token was returned.')
-  }
-  return data.csrfToken
+let cachedCsrfToken = ''
+let csrfTokenPromise = null
+
+function clearCsrfTokenCache() {
+  cachedCsrfToken = ''
+  csrfTokenPromise = null
 }
 
-async function api(path, options = {}) {
+async function getCsrfToken({ forceRefresh = false } = {}) {
+  if (!forceRefresh && cachedCsrfToken) return cachedCsrfToken
+  if (!forceRefresh && csrfTokenPromise) return csrfTokenPromise
+
+  let request
+  request = (async () => {
+    let response
+    try {
+      response = await fetch(`${API}/csrf/`, {
+        credentials: 'include',
+      })
+    } catch {
+      throw new Error('Unable to reach the server. It may be starting up or offline. Please try again.')
+    }
+    if (!response.ok) {
+      if (response.status >= 502 && response.status <= 504) {
+        throw new Error('The server is temporarily unavailable (it may be waking up). Please retry in a moment.')
+      }
+      throw new Error('Unable to initialize CSRF protection. Please retry.')
+    }
+    const data = await response.json().catch(() => ({}))
+    if (!data.csrfToken) {
+      throw new Error('CSRF initialization failed: no token was returned.')
+    }
+    if (csrfTokenPromise === request) {
+      cachedCsrfToken = data.csrfToken
+    }
+    return data.csrfToken
+  })()
+
+  csrfTokenPromise = request
+  try {
+    return await request
+  } finally {
+    if (csrfTokenPromise === request) csrfTokenPromise = null
+  }
+}
+
+async function api(path, options = {}, { _retriedCsrf = false } = {}) {
   const method = (options.method || 'GET').toUpperCase()
+  const isMutation = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)
   const headers = {
     ...(options.headers || {}),
   }
-  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
-    try {
-      headers['X-CSRFToken'] = await getCsrfToken()
-    } catch (error) {
-      throw error
-    }
+  if (isMutation) {
+    headers['X-CSRFToken'] = await getCsrfToken()
   }
-  const response = await fetch(`${API}${path}`, {
-    ...options,
-    credentials: 'include',
-    headers,
-  })
+  let response
+  try {
+    response = await fetch(`${API}${path}`, {
+      ...options,
+      credentials: 'include',
+      headers,
+    })
+  } catch {
+    throw new Error('Unable to reach the server. It may be starting up or offline. Please try again.')
+  }
   if (!response.ok) {
-    const body = await response.json().catch(() => ({}))
+    const contentType = response.headers.get('content-type') || ''
+    const isJson = contentType.includes('application/json')
+    const body = isJson ? await response.json().catch(() => ({})) : {}
+    let isCsrfFailure = isJson && String(body.detail || '').toLowerCase().includes('csrf')
+    if (isMutation && !_retriedCsrf && response.status === 403 && !isJson) {
+      const rawText = await response.text().catch(() => '')
+      isCsrfFailure = rawText.toLowerCase().includes('csrf')
+    }
+    // If Django rotated or expired the CSRF token, refresh once and retry safely.
+    if (isMutation && !_retriedCsrf && response.status === 403 && isCsrfFailure) {
+      clearCsrfTokenCache()
+      return api(path, options, { _retriedCsrf: true })
+    }
+    if (response.status >= 502 && response.status <= 504) {
+      throw new Error('The server is temporarily unavailable (it may be waking up). Please retry in a moment.')
+    }
     const message = body.detail || Object.entries(body).map(([field, value]) =>
       `${field.replace(/_/g, ' ')}: ${Array.isArray(value) ? value.join(' ') : value}`
     ).join(' ')
@@ -295,6 +344,9 @@ function PublicPortfolio({ theme, onToggleTheme }) {
 function AdminDashboard({ theme, onToggleTheme }) {
   const [user, setUser] = useState(null)
   const [login, setLogin] = useState({ username: '', password: '' })
+  const [showPassword, setShowPassword] = useState(false)
+  const [isSigningIn, setIsSigningIn] = useState(false)
+  const signingInRef = useRef(false)
   const [error, setError] = useState('')
   const [section, setSection] = useState('overview')
   const [stats, setStats] = useState({})
@@ -322,8 +374,22 @@ function AdminDashboard({ theme, onToggleTheme }) {
   const [passwordStatus, setPasswordStatus] = useState('')
 
   useEffect(() => {
-    api('/auth/me/').then(setUser).catch(() => setUser(null))
+    let active = true
+    api('/auth/me/')
+      .then(nextUser => {
+        if (active) setUser(nextUser)
+      })
+      .catch(() => {
+        if (active) setUser(null)
+      })
+    return () => { active = false }
   }, [])
+
+  useEffect(() => {
+    if (user) return
+    // Warm the CSRF token while the user enters credentials to avoid a sequential round-trip on submit.
+    getCsrfToken().catch(() => {})
+  }, [user])
 
   useEffect(() => {
     if (!user) return
@@ -348,7 +414,7 @@ function AdminDashboard({ theme, onToggleTheme }) {
         setProfile(nextProfile)
       })
       .catch(error => {
-        if (active) setError(error)
+        if (active) setError(error.message)
       })
       .finally(() => {
         if (active) setExperiencesLoaded(true)
@@ -357,13 +423,34 @@ function AdminDashboard({ theme, onToggleTheme }) {
   }, [user])
 
   async function signIn(event) {
-    event.preventDefault(); setError('')
-    try { setUser(await api('/auth/login/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(login) })) }
-    catch (error) { setError(error.message) }
+    event.preventDefault()
+    if (signingInRef.current) return
+    signingInRef.current = true
+    setError('')
+    setIsSigningIn(true)
+    try {
+      const nextUser = await api('/auth/login/', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(login),
+      })
+      // Django rotates the CSRF token on login; clear cache so the next mutation fetches a fresh token.
+      clearCsrfTokenCache()
+      setShowPassword(false)
+      setUser(nextUser)
+    } catch (error) {
+      setError(error.message)
+    } finally {
+      signingInRef.current = false
+      setIsSigningIn(false)
+    }
   }
 
   async function logout() {
-    await api('/auth/logout/', { method: 'POST' }); setUser(null); setExperiencesLoaded(false)
+    await api('/auth/logout/', { method: 'POST' })
+    clearCsrfTokenCache()
+    setUser(null)
+    setExperiencesLoaded(false)
   }
 
   async function createProject(event) {
@@ -688,10 +775,34 @@ function AdminDashboard({ theme, onToggleTheme }) {
       <form className="login-card" onSubmit={signIn}>
         <a className="brand" href="/"><span className="brand-mark">A</span><span>Portfolio<small>Admin</small></span></a>
         <h1>Welcome back</h1><p>Sign in to manage your portfolio.</p>
-        <label>Username<input required value={login.username} onChange={e => setLogin({...login, username: e.target.value})} /></label>
-        <label>Password<input required type="password" value={login.password} onChange={e => setLogin({...login, password: e.target.value})} /></label>
+        <label>Username<input required autoComplete="username" disabled={isSigningIn} value={login.username} onChange={e => setLogin({...login, username: e.target.value})} /></label>
+        <label>
+          Password
+          <div className="password-input-wrap">
+            <input
+              required
+              type={showPassword ? 'text' : 'password'}
+              autoComplete="current-password"
+              disabled={isSigningIn}
+              value={login.password}
+              onChange={e => setLogin({...login, password: e.target.value})}
+            />
+            <button
+              type="button"
+              className="password-toggle"
+              onClick={() => setShowPassword(current => !current)}
+              aria-label={showPassword ? 'Hide password' : 'Show password'}
+              aria-pressed={showPassword}
+              title={showPassword ? 'Hide password' : 'Show password'}
+            >
+              {showPassword ? <EyeOff size={18} aria-hidden="true" /> : <Eye size={18} aria-hidden="true" />}
+            </button>
+          </div>
+        </label>
         {error && <div className="error">{error}</div>}
-        <button className="button primary" type="submit">Sign In</button>
+        <button className="button primary" type="submit" disabled={isSigningIn}>
+          {isSigningIn ? <><Loader2 size={16} className="spin" aria-hidden="true" /> Signing in...</> : 'Sign In'}
+        </button>
       </form>
     </div>
   )

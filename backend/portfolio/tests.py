@@ -1,19 +1,24 @@
 import shutil
 import tempfile
 from io import BytesIO
+from unittest.mock import patch
 
 from django.contrib.auth.models import User
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from PIL import Image
 from rest_framework.test import APIClient, APITestCase
 
-from .models import Experience, Profile
+from .admin import ProfileAdminForm, ProjectAdminForm
+from .models import Experience, Profile, Project
+from .validators import MAX_IMAGE_PIXELS, MAX_UPLOAD_SIZE_BYTES, validate_uploaded_image, validate_uploaded_pdf
 
 
 class CsrfAndAuthenticationTests(APITestCase):
     def setUp(self):
+        cache.clear()
         self.client = APIClient(enforce_csrf_checks=True)
         self.admin = User.objects.create_user(
             username='csrf-test-admin',
@@ -125,6 +130,7 @@ class CsrfAndAuthenticationTests(APITestCase):
 
 class ProfileImageTests(APITestCase):
     def setUp(self):
+        cache.clear()
         self.media_dir = tempfile.mkdtemp()
         self.settings_override = override_settings(MEDIA_ROOT=self.media_dir)
         self.settings_override.enable()
@@ -232,6 +238,7 @@ class ProfileImageTests(APITestCase):
 
 class ExperienceAPITests(APITestCase):
     def setUp(self):
+        cache.clear()
         self.client = APIClient(enforce_csrf_checks=True)
         self.admin = User.objects.create_user(
             username='exp-test-admin',
@@ -498,3 +505,311 @@ class ExperienceAPITests(APITestCase):
             description='Work',
         )
         valid_current.full_clean()
+
+
+class LoginRateLimitTests(APITestCase):
+    def setUp(self):
+        cache.clear()
+        self.client = APIClient(enforce_csrf_checks=True)
+        self.admin = User.objects.create_user(
+            username='throttle-admin',
+            password='valid-test-password-123',
+            is_staff=True,
+            is_superuser=True,
+        )
+
+    def initialize_csrf(self):
+        response = self.client.get('/api/csrf/')
+        self.assertEqual(response.status_code, 200)
+        return response.json()['csrfToken']
+
+    def test_repeated_login_attempts_return_429_with_retry_after(self):
+        token = self.initialize_csrf()
+        for _ in range(5):
+            response = self.client.post(
+                '/api/auth/login/',
+                {'username': self.admin.username, 'password': 'wrong-password'},
+                format='json',
+                HTTP_X_CSRFTOKEN=token,
+            )
+            self.assertEqual(response.status_code, 401)
+            self.assertEqual(response.json(), {'detail': 'Invalid credentials.'})
+
+        throttled = self.client.post(
+            '/api/auth/login/',
+            {'username': self.admin.username, 'password': 'valid-test-password-123'},
+            format='json',
+            HTTP_X_CSRFTOKEN=token,
+        )
+        self.assertEqual(throttled.status_code, 429)
+        self.assertIn('Retry-After', throttled.headers)
+
+        # Public GET endpoints remain unthrottled
+        self.assertEqual(self.client.get('/api/profile/').status_code, 200)
+        self.assertEqual(self.client.get('/api/projects/').status_code, 200)
+        self.assertEqual(self.client.get('/api/experiences/').status_code, 200)
+
+
+class FileUploadSecurityTests(APITestCase):
+    def setUp(self):
+        cache.clear()
+        self.media_dir = tempfile.mkdtemp()
+        self.settings_override = override_settings(MEDIA_ROOT=self.media_dir)
+        self.settings_override.enable()
+        self.addCleanup(self.settings_override.disable)
+        self.addCleanup(shutil.rmtree, self.media_dir, True)
+
+        self.client = APIClient(enforce_csrf_checks=True)
+        self.admin = User.objects.create_user(
+            username='upload-admin',
+            password='valid-test-password-123',
+            is_staff=True,
+            is_superuser=True,
+        )
+        self.regular_user = User.objects.create_user(
+            username='upload-user',
+            password='valid-test-password-123',
+            is_staff=False,
+            is_superuser=False,
+        )
+        self.profile = Profile.objects.create(
+            name='Upload Test',
+            title='Engineer',
+            bio='Bio',
+            email='upload@example.com',
+        )
+
+    def initialize_csrf(self):
+        response = self.client.get('/api/csrf/')
+        self.assertEqual(response.status_code, 200)
+        return response.json()['csrfToken']
+
+    def login_as_admin(self):
+        token = self.initialize_csrf()
+        response = self.client.post(
+            '/api/auth/login/',
+            {'username': self.admin.username, 'password': 'valid-test-password-123'},
+            format='json',
+            HTTP_X_CSRFTOKEN=token,
+        )
+        self.assertEqual(response.status_code, 200)
+
+    def make_png(self, name='valid.png'):
+        buffer = BytesIO()
+        Image.new('RGB', (4, 4), (40, 80, 120)).save(buffer, format='PNG')
+        return SimpleUploadedFile(name, buffer.getvalue(), content_type='image/png')
+
+    def make_pdf(self, name='resume.pdf'):
+        payload = (
+            b'%PDF-1.4\n'
+            b'1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n'
+            b'2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n'
+            b'%%EOF\n'
+        )
+        return SimpleUploadedFile(name, payload, content_type='application/pdf')
+
+    def test_valid_image_and_pdf_uploads_succeed(self):
+        self.login_as_admin()
+        token = self.initialize_csrf()
+
+        profile_resp = self.client.patch(
+            '/api/admin/profile/',
+            {'profile_image': self.make_png('avatar.png'), 'resume': self.make_pdf('cv.pdf')},
+            format='multipart',
+            HTTP_X_CSRFTOKEN=token,
+        )
+        self.assertEqual(profile_resp.status_code, 200)
+
+        token = self.initialize_csrf()
+        project_resp = self.client.post(
+            '/api/admin/projects/',
+            {
+                'title': 'Secure Upload Project',
+                'description': 'Valid image project',
+                'image': self.make_png('project.png'),
+            },
+            format='multipart',
+            HTTP_X_CSRFTOKEN=token,
+        )
+        self.assertEqual(project_resp.status_code, 201)
+        self.assertEqual(Project.objects.count(), 1)
+
+    def test_oversized_and_disguised_uploads_are_rejected(self):
+        self.login_as_admin()
+        oversized_bytes = b'A' * (MAX_UPLOAD_SIZE_BYTES + 10)
+
+        invalid_images = [
+            SimpleUploadedFile('big.png', oversized_bytes, content_type='image/png'),
+            SimpleUploadedFile('evil.svg', b'<svg xmlns="http://www.w3.org/2000/svg"></svg>', content_type='image/svg+xml'),
+            SimpleUploadedFile('disguised.png', b'<html><script>alert(1)</script></html>', content_type='image/png'),
+            SimpleUploadedFile('exe.png', b'MZ\x90\x00binary', content_type='image/png'),
+        ]
+        for bad_file in invalid_images:
+            token = self.initialize_csrf()
+            resp = self.client.patch(
+                '/api/admin/profile/',
+                {'profile_image': bad_file},
+                format='multipart',
+                HTTP_X_CSRFTOKEN=token,
+            )
+            self.assertEqual(resp.status_code, 400, f'Expected 400 for {bad_file.name}')
+
+        invalid_pdfs = [
+            SimpleUploadedFile('big.pdf', b'%PDF-1.4\n' + oversized_bytes + b'\nobj\n%%EOF', content_type='application/pdf'),
+            SimpleUploadedFile('fake.pdf', b'<html><body>Not a PDF</body></html>', content_type='application/pdf'),
+            SimpleUploadedFile('svg.pdf', b'<svg onload="alert(1)"></svg>', content_type='application/pdf'),
+            SimpleUploadedFile('exe.pdf', b'MZ\x90\x00fakeexe', content_type='application/pdf'),
+            SimpleUploadedFile('broken.pdf', b'%PDF-1.4\ntruncated content only', content_type='application/pdf'),
+            SimpleUploadedFile('wrong.html', b'<html>hi</html>', content_type='text/html'),
+        ]
+        for bad_pdf in invalid_pdfs:
+            token = self.initialize_csrf()
+            resp = self.client.patch(
+                '/api/admin/profile/',
+                {'resume': bad_pdf},
+                format='multipart',
+                HTTP_X_CSRFTOKEN=token,
+            )
+            self.assertEqual(resp.status_code, 400, f'Expected 400 for {bad_pdf.name}')
+
+    def test_project_image_rejects_disguised_file(self):
+        self.login_as_admin()
+        token = self.initialize_csrf()
+        resp = self.client.post(
+            '/api/admin/projects/',
+            {
+                'title': 'Bad Image Project',
+                'description': 'Should fail',
+                'image': SimpleUploadedFile('bad.png', b'<svg></svg>', content_type='image/png'),
+            },
+            format='multipart',
+            HTTP_X_CSRFTOKEN=token,
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn('image', resp.json())
+
+    def test_upload_endpoints_enforce_admin_authorization(self):
+        token = self.initialize_csrf()
+        self.assertEqual(
+            self.client.patch('/api/admin/profile/', {'resume': self.make_pdf()}, format='multipart', HTTP_X_CSRFTOKEN=token).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                '/api/admin/projects/',
+                {'title': 'Blocked', 'description': 'Blocked', 'image': self.make_png()},
+                format='multipart',
+                HTTP_X_CSRFTOKEN=token,
+            ).status_code,
+            403,
+        )
+
+        self.client.force_login(self.regular_user)
+        token = self.initialize_csrf()
+        self.assertEqual(
+            self.client.patch('/api/admin/profile/', {'profile_image': self.make_png()}, format='multipart', HTTP_X_CSRFTOKEN=token).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                '/api/admin/projects/',
+                {'title': 'Blocked', 'description': 'Blocked', 'image': self.make_png()},
+                format='multipart',
+                HTTP_X_CSRFTOKEN=token,
+            ).status_code,
+            403,
+        )
+
+    def test_django_admin_forms_reject_invalid_uploads(self):
+        bad_profile_form = ProfileAdminForm(
+            data={'name': 'Test', 'title': 'Eng', 'bio': 'Bio', 'email': 'a@example.com'},
+            files={
+                'profile_image': SimpleUploadedFile('fake.png', b'<html>no</html>', content_type='image/png'),
+                'resume': SimpleUploadedFile('bad.pdf', b'%PDF-1.4 incomplete', content_type='application/pdf'),
+            },
+            instance=self.profile,
+        )
+        self.assertFalse(bad_profile_form.is_valid())
+        self.assertIn('profile_image', bad_profile_form.errors)
+        self.assertIn('resume', bad_profile_form.errors)
+
+        bad_project_form = ProjectAdminForm(
+            data={'title': 'Proj', 'description': 'Desc', 'technologies': '[]', 'is_featured': False, 'is_published': True},
+            files={'image': SimpleUploadedFile('evil.svg', b'<svg></svg>', content_type='image/svg+xml')},
+        )
+        self.assertFalse(bad_project_form.is_valid())
+        self.assertIn('image', bad_project_form.errors)
+
+    def test_validators_reject_path_traversal_filenames(self):
+        class RawNamedFile(BytesIO):
+            def __init__(self, data, name, content_type):
+                super().__init__(data)
+                self.name = name
+                self.size = len(data)
+                self.content_type = content_type
+
+        png_data = self.make_png('traversal.png').read()
+        raw_png = RawNamedFile(png_data, '../traversal.png', 'image/png')
+        with self.assertRaises(ValidationError):
+            validate_uploaded_image(raw_png)
+
+        pdf_data = self.make_pdf('traversal.pdf').read()
+        raw_pdf = RawNamedFile(pdf_data, '../../traversal.pdf', 'application/pdf')
+        with self.assertRaises(ValidationError):
+            validate_uploaded_pdf(raw_pdf)
+
+    def test_oversized_pixel_dimensions_and_decompression_bombs_rejected(self):
+        # Genuine 7000x6000 PNG (42,000,000 pixels > 40,000,000 limit, well under 5 MB compressed)
+        buffer = BytesIO()
+        Image.new('1', (7000, 6000), 0).save(buffer, format='PNG')
+        high_pixel_png = SimpleUploadedFile('huge-dims.png', buffer.getvalue(), content_type='image/png')
+        self.assertLess(high_pixel_png.size, MAX_UPLOAD_SIZE_BYTES)
+
+        with self.assertRaises(ValidationError):
+            validate_uploaded_image(high_pixel_png)
+        self.assertEqual(high_pixel_png.tell(), 0)
+
+        self.login_as_admin()
+        token = self.initialize_csrf()
+        profile_resp = self.client.patch(
+            '/api/admin/profile/',
+            {'profile_image': SimpleUploadedFile('huge-dims.png', buffer.getvalue(), content_type='image/png')},
+            format='multipart',
+            HTTP_X_CSRFTOKEN=token,
+        )
+        self.assertEqual(profile_resp.status_code, 400)
+        self.assertIn('profile_image', profile_resp.json())
+
+        token = self.initialize_csrf()
+        project_resp = self.client.post(
+            '/api/admin/projects/',
+            {
+                'title': 'Huge Dims Project',
+                'description': 'Should reject oversized pixel count',
+                'image': SimpleUploadedFile('huge-dims.png', buffer.getvalue(), content_type='image/png'),
+            },
+            format='multipart',
+            HTTP_X_CSRFTOKEN=token,
+        )
+        self.assertEqual(project_resp.status_code, 400)
+        self.assertIn('image', project_resp.json())
+
+        # Pillow DecompressionBombWarning and DecompressionBombError handling
+        warn_buf = BytesIO()
+        Image.new('RGB', (12, 12), (10, 20, 30)).save(warn_buf, format='PNG')
+        bomb_warn_file = SimpleUploadedFile('warn.png', warn_buf.getvalue(), content_type='image/png')
+
+        err_buf = BytesIO()
+        Image.new('RGB', (15, 15), (10, 20, 30)).save(err_buf, format='PNG')
+        bomb_err_file = SimpleUploadedFile('bomb.png', err_buf.getvalue(), content_type='image/png')
+
+        with patch.object(Image, 'MAX_IMAGE_PIXELS', 100):
+            with self.assertRaises(ValidationError):
+                validate_uploaded_image(bomb_warn_file)
+            self.assertEqual(bomb_warn_file.tell(), 0)
+
+            with self.assertRaises(ValidationError):
+                validate_uploaded_image(bomb_err_file)
+            self.assertEqual(bomb_err_file.tell(), 0)
+
+        self.assertEqual(MAX_IMAGE_PIXELS, 40_000_000)

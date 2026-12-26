@@ -1,5 +1,7 @@
+from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
 from .models import Achievement, Education, Experience, Profile, Project, Skill
+from .validators import validate_uploaded_image, validate_uploaded_pdf
 
 
 class ProfileSerializer(serializers.ModelSerializer):
@@ -17,8 +19,19 @@ class ProfileSerializer(serializers.ModelSerializer):
         return data
 
     def validate_profile_image(self, value):
-        if value and value.size > 5 * 1024 * 1024:
-            raise serializers.ValidationError('Profile picture must be smaller than 5 MB.')
+        if value:
+            try:
+                validate_uploaded_image(value, label='Profile picture')
+            except DjangoValidationError as error:
+                raise serializers.ValidationError(error.messages)
+        return value
+
+    def validate_resume(self, value):
+        if value:
+            try:
+                validate_uploaded_pdf(value, label='Resume PDF')
+            except DjangoValidationError as error:
+                raise serializers.ValidationError(error.messages)
         return value
 
     def update(self, instance, validated_data):
@@ -42,6 +55,14 @@ class ProjectSerializer(serializers.ModelSerializer):
         if instance.image and request:
             data['image'] = request.build_absolute_uri(instance.image.url)
         return data
+
+    def validate_image(self, value):
+        if value:
+            try:
+                validate_uploaded_image(value, label='Project image')
+            except DjangoValidationError as error:
+                raise serializers.ValidationError(error.messages)
+        return value
 
 
 class SkillSerializer(serializers.ModelSerializer):
